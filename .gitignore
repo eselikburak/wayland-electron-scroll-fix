@@ -1,0 +1,14 @@
+# Compiled binaries
+wayland-scroll-proxy
+*.o
+*.so
+
+# Runtime/backup/cache artifacts (never commit)
+backups/
+*.orig
+state.json
+binary-cache.json
+sync.lock
+__pycache__/
+*.pyc
+.DS_Store

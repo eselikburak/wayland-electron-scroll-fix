@@ -1,0 +1,15 @@
+[Unit]
+Description=Watch application directories for new/updated Chromium and Electron apps
+
+[Path]
+PathChanged=/usr/share/applications
+PathChanged=/usr/local/share/applications
+PathChanged=/var/lib/flatpak/exports/share/applications
+PathChanged=%h/.local/share/flatpak/exports/share/applications
+PathChanged=/var/lib/snapd/desktop/applications
+PathChanged=%h/.local/share/applications
+TriggerLimitIntervalSec=15s
+TriggerLimitBurst=5
+
+[Install]
+WantedBy=default.target

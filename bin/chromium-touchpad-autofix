@@ -1,0 +1,1014 @@
+#!/usr/bin/env python3
+"""
+chromium-touchpad-autofix — Automatic binary-aware Wayland touchpad scroll fix
+for Chromium & Electron applications (APT/.deb, Flatpak, Snap, and user-local).
+
+Strategy:
+  1. Pure Chromium browsers (non-Electron) whose binary supports
+     WaylandUnscaledTouchpadScrolling (e.g. Google Chrome 156+, Brave):
+       --ozone-platform-hint=auto
+       --enable-features=WaylandUnscaledTouchpadScrolling:scroll_scaling_factor/<factor>
+  2. ALL Electron apps (Notion, Antigravity, VS Code, Discord, Obsidian, etc.)
+     and legacy Chromium (< 156) apps:
+       Launched via ~/.local/bin/chromium-scroll-launch (native Wayland through
+       wayland-scroll-proxy) + --ozone-platform-hint=auto.
+     Why proxy instead of --enable-features or --ozone-platform=x11?
+       - Immune to Electron apps (like Notion / @sentry/electron) calling
+         app.commandLine.appendSwitch("enable-features", ...) and wiping CLI flags.
+       - Works on older Electron/Chromium (like Antigravity Chrome 152).
+       - Preserves 100% native Wayland silky kinetic momentum (axis_stop),
+         normal mouse wheel scrolling, pinch-to-zoom, GPU/DMA-BUF, and Flatpak.
+       - Live-tunable speed via SIGHUP without restarting apps!
+"""
+
+from __future__ import annotations
+
+import argparse
+import configparser
+import fcntl
+import hashlib
+import json
+import mmap
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Dict, List, Optional, Tuple
+
+HOME = Path.home()
+CONFIG_PATH = HOME / ".config" / "chromium-touchpad-autofix.conf"
+SCROLL_LAUNCH = HOME / ".local" / "bin" / "chromium-scroll-launch"
+USER_APPS_DIR = HOME / ".local" / "share" / "applications"
+STATE_DIR = HOME / ".local" / "share" / "chromium-touchpad-autofix"
+BACKUP_DIR = STATE_DIR / "backups"
+STATE_PATH = STATE_DIR / "state.json"
+CACHE_DIR = HOME / ".cache" / "chromium-touchpad-autofix"
+CACHE_PATH = CACHE_DIR / "binary-cache.json"
+LOCK_PATH = CACHE_DIR / "sync.lock"
+
+UPSTREAM_APP_DIRS = [
+    HOME / ".local" / "share" / "flatpak" / "exports" / "share" / "applications",
+    Path("/var/lib/flatpak/exports/share/applications"),
+    Path("/var/lib/snapd/desktop/applications"),
+    Path("/usr/local/share/applications"),
+    Path("/usr/share/applications"),
+]
+
+MANAGED_KEY = "X-TouchpadAutofix-Managed"
+SOURCE_KEY = "X-TouchpadAutofix-Source"
+MODE_KEY = "X-TouchpadAutofix-Mode"
+HASH_KEY = "X-TouchpadAutofix-SourceHash"
+
+CHROMIUM_DIR_MARKERS = (
+    "chrome_100_percent.pak",
+    "chrome_200_percent.pak",
+    "resources.pak",
+    "LICENSE.electron.txt",
+    "LICENSES.chromium.html",
+)
+
+FIELD_CODE_RE = re.compile(r"^%[a-zA-Z]$")
+FEATURE_NAME = "WaylandUnscaledTouchpadScrolling"
+DEFAULT_SCROLL_FACTOR = "1.5"
+DEFAULT_PROXY_FACTOR = "0.15"
+
+
+@dataclass
+class Settings:
+    scroll_scaling_factor: str = DEFAULT_SCROLL_FACTOR
+    wayland_scroll_factor: str = DEFAULT_PROXY_FACTOR
+    electron_mode: str = "proxy"
+    exclude_apps: Tuple[str, ...] = ()
+
+
+@dataclass
+class BinaryCapability:
+    binary_path: str
+    is_chromium: bool
+    is_electron: bool
+    has_unscaled_scroll: bool
+    has_scaling_factor: bool
+    chrome_version: str = ""
+    electron_version: str = ""
+
+
+def load_settings() -> Settings:
+    cfg = configparser.ConfigParser()
+    if CONFIG_PATH.exists():
+        try:
+            cfg.read(CONFIG_PATH, encoding="utf-8")
+        except configparser.Error:
+            pass
+    sec = cfg["touchpad"] if cfg.has_section("touchpad") else {}
+
+    factor = str(sec.get("scroll_scaling_factor", DEFAULT_SCROLL_FACTOR)).strip()
+    try:
+        if not (0.1 <= float(factor) <= 10.0):
+            factor = DEFAULT_SCROLL_FACTOR
+    except ValueError:
+        factor = DEFAULT_SCROLL_FACTOR
+
+    pfactor = str(sec.get("wayland_scroll_factor", DEFAULT_PROXY_FACTOR)).strip()
+    try:
+        if not (0.02 <= float(pfactor) <= 5.0):
+            pfactor = DEFAULT_PROXY_FACTOR
+    except ValueError:
+        pfactor = DEFAULT_PROXY_FACTOR
+
+    emode = str(sec.get("electron_mode", "proxy")).strip().lower()
+    if emode not in ("proxy", "x11", "none"):
+        emode = "proxy"
+
+    raw_excl = str(sec.get("exclude_apps", "")).strip()
+    excl = tuple(x.strip() for x in raw_excl.split(",") if x.strip())
+    return Settings(
+        scroll_scaling_factor=factor,
+        wayland_scroll_factor=pfactor,
+        electron_mode=emode,
+        exclude_apps=excl,
+    )
+
+
+def load_json(path: Path) -> dict:
+    if not path.exists():
+        return {}
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+
+def save_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.replace(path)
+
+
+def is_elf_file(path: Path) -> bool:
+    try:
+        if not path.is_file() or path.stat().st_size < 64:
+            return False
+        with path.open("rb") as f:
+            return f.read(4) == b"\x7fELF"
+    except OSError:
+        return False
+
+
+def has_chromium_dir_markers(directory: Path) -> bool:
+    try:
+        for marker in CHROMIUM_DIR_MARKERS:
+            if (directory / marker).exists():
+                return True
+        res = directory / "resources"
+        if (res / "app.asar").exists() or (res / "default_app.asar").exists():
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def has_electron_dir_markers(directory: Path) -> bool:
+    try:
+        if (directory / "LICENSE.electron.txt").exists():
+            return True
+        res = directory / "resources"
+        if (res / "app.asar").exists() or (res / "default_app.asar").exists():
+            return True
+    except OSError:
+        pass
+    return False
+
+
+def find_largest_elf_in_dir(directory: Path, max_depth: int = 3) -> Optional[Path]:
+    """Find the main Chromium/Electron ELF binary (usually > 30 MB) under directory."""
+    best: Optional[Tuple[int, Path]] = None
+    try:
+        base_parts = len(directory.parts)
+        for root, dirs, files in os.walk(directory):
+            root_path = Path(root)
+            depth = len(root_path.parts) - base_parts
+            if depth >= max_depth:
+                dirs[:] = []
+            dirs[:] = [
+                d for d in dirs
+                if d not in ("locales", "icons", "locale", "licenses", "man", "doc", "node_modules")
+            ]
+            for name in files:
+                if name.endswith((".so", ".pak", ".dat", ".bin", ".asar", ".png", ".svg", ".html", ".json")):
+                    continue
+                if ".so." in name or name in ("chrome-sandbox", "chrome_crashpad_handler", "zypak-helper", "zypak-sandbox"):
+                    continue
+                p = root_path / name
+                try:
+                    st = p.stat()
+                except OSError:
+                    continue
+                if st.st_size < 30 * 1024 * 1024:
+                    continue
+                if not os.access(p, os.X_OK):
+                    continue
+                if is_elf_file(p):
+                    if best is None or st.st_size > best[0]:
+                        best = (st.st_size, p)
+    except OSError:
+        return None
+    return best[1] if best else None
+
+
+def inspect_binary(binary_path: Path, cache: dict) -> BinaryCapability:
+    real = binary_path.resolve()
+    key = str(real)
+    try:
+        st = real.stat()
+    except OSError:
+        return BinaryCapability(key, False, False, False, False)
+
+    cached = cache.get(key)
+    if (
+        isinstance(cached, dict)
+        and cached.get("schema") == 2
+        and cached.get("mtime_ns") == st.st_mtime_ns
+        and cached.get("size") == st.st_size
+    ):
+        return BinaryCapability(
+            binary_path=key,
+            is_chromium=bool(cached.get("is_chromium")),
+            is_electron=bool(cached.get("is_electron")),
+            has_unscaled_scroll=bool(cached.get("has_unscaled_scroll")),
+            has_scaling_factor=bool(cached.get("has_scaling_factor")),
+            chrome_version=str(cached.get("chrome_version", "")),
+            electron_version=str(cached.get("electron_version", "")),
+        )
+
+    is_chromium = False
+    is_electron = False
+    has_unscaled = False
+    has_factor = False
+    chrome_ver = ""
+    electron_ver = ""
+
+    if is_elf_file(real) and st.st_size >= 30 * 1024 * 1024:
+        try:
+            with real.open("rb") as f:
+                with mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as mm:
+                    has_ozone = mm.find(b"ozone-platform") != -1
+                    if has_ozone and (
+                        has_chromium_dir_markers(real.parent)
+                        or mm.find(b"WaylandEventSource") != -1
+                        or mm.find(b"kWaylandFractionalScaleV1") != -1
+                    ):
+                        is_chromium = True
+                        has_unscaled = mm.find(b"WaylandUnscaledTouchpadScrolling") != -1
+                        has_factor = mm.find(b"scroll_scaling_factor") != -1
+                        m_chr = re.search(rb"Chrome/([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)", mm)
+                        if m_chr:
+                            chrome_ver = m_chr.group(1).decode("ascii", errors="ignore")
+                        m_el = re.search(rb"Electron/([0-9]+\.[0-9]+\.[0-9]+)", mm)
+                        if m_el:
+                            electron_ver = m_el.group(1).decode("ascii", errors="ignore")
+                        is_electron = bool(electron_ver) or has_electron_dir_markers(real.parent)
+        except OSError:
+            pass
+
+    cache[key] = {
+        "schema": 2,
+        "mtime_ns": st.st_mtime_ns,
+        "size": st.st_size,
+        "is_chromium": is_chromium,
+        "is_electron": is_electron,
+        "has_unscaled_scroll": has_unscaled,
+        "has_scaling_factor": has_factor,
+        "chrome_version": chrome_ver,
+        "electron_version": electron_ver,
+    }
+    return BinaryCapability(
+        binary_path=key,
+        is_chromium=is_chromium,
+        is_electron=is_electron,
+        has_unscaled_scroll=has_unscaled,
+        has_scaling_factor=has_factor,
+        chrome_version=chrome_ver,
+        electron_version=electron_ver,
+    )
+
+
+def resolve_wrapper_to_binary(exec_path: Path, depth: int = 0) -> Optional[Path]:
+    """Follow symlinks and shell wrapper scripts to locate the underlying Chromium/Electron ELF."""
+    if depth > 4:
+        return None
+    try:
+        real = exec_path.resolve()
+    except OSError:
+        return None
+    if not real.exists():
+        return None
+
+    if is_elf_file(real):
+        if real.stat().st_size >= 30 * 1024 * 1024:
+            return real
+        if has_chromium_dir_markers(real.parent):
+            found = find_largest_elf_in_dir(real.parent, max_depth=2)
+            if found:
+                return found
+        return None
+
+    try:
+        if real.stat().st_size > 128 * 1024:
+            return None
+        content = real.read_text(encoding="utf-8", errors="ignore")
+    except OSError:
+        return None
+
+    if has_chromium_dir_markers(real.parent):
+        found = find_largest_elf_in_dir(real.parent, max_depth=2)
+        if found:
+            return found
+
+    candidates: List[Path] = []
+    expanded = content.replace("$HOME", str(HOME)).replace("${HOME}", str(HOME))
+    expanded = expanded.replace("$HERE", str(real.parent)).replace("${HERE}", str(real.parent))
+    for match in re.finditer(r'["\']?(/[^\s"\';&|]+)["\']?', expanded):
+        raw_p = match.group(1).rstrip(")")
+        if (
+            raw_p in ("/bin/sh", "/bin/bash", "/usr/bin/env", "/dev/null", "/usr/bin/flatpak")
+            or raw_p.endswith("/chromium-touchpad-autofix")
+            or raw_p.endswith("/chromium-scroll-launch")
+        ):
+            continue
+        p = Path(raw_p)
+        if p.exists() and p != real:
+            candidates.append(p)
+
+    for cand in candidates:
+        if cand.is_dir() and has_chromium_dir_markers(cand):
+            found = find_largest_elf_in_dir(cand, max_depth=2)
+            if found:
+                return found
+        elif cand.is_file():
+            res = resolve_wrapper_to_binary(cand, depth + 1)
+            if res:
+                return res
+
+    return None
+
+
+def parse_desktop_meta(text: str) -> Dict[str, str]:
+    meta: Dict[str, str] = {}
+    in_main = False
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("["):
+            in_main = (line == "[Desktop Entry]")
+            continue
+        if in_main and "=" in line:
+            k, v = line.split("=", 1)
+            meta[k.strip()] = v.strip()
+    return meta
+
+
+def strip_scroll_launch_prefix(tokens: List[str]) -> List[str]:
+    if tokens and os.path.basename(tokens[0]) == "chromium-scroll-launch":
+        return tokens[1:]
+    return tokens
+
+
+def parse_exec_command(exec_value: str) -> Tuple[str, List[str]]:
+    try:
+        tokens = shlex.split(exec_value)
+    except ValueError:
+        tokens = exec_value.split()
+    tokens = strip_scroll_launch_prefix(tokens)
+    if not tokens:
+        return ("native", [])
+
+    idx = 0
+    if os.path.basename(tokens[0]) == "env":
+        idx = 1
+        while idx < len(tokens) and ("=" in tokens[idx] or tokens[idx].startswith("-")):
+            idx += 1
+
+    if idx < len(tokens):
+        cmd = tokens[idx]
+        base = os.path.basename(cmd)
+        if base == "flatpak" and idx + 1 < len(tokens) and tokens[idx + 1] == "run":
+            return ("flatpak", tokens)
+        if cmd.startswith("/snap/bin/") or "/snap/" in cmd:
+            return ("snap", tokens)
+    return ("native", tokens)
+
+
+def locate_app_binary(desktop_path: Path, meta: Dict[str, str]) -> Tuple[str, Optional[str], Optional[Path]]:
+    exec_val = meta.get("Exec", "")
+    if not exec_val:
+        return ("native", None, None)
+
+    pkg, tokens = parse_exec_command(exec_val)
+
+    flatpak_id = meta.get("X-Flatpak", "").strip()
+    if pkg == "flatpak" or flatpak_id:
+        if not flatpak_id:
+            try:
+                run_i = tokens.index("run")
+                for tok in tokens[run_i + 1:]:
+                    if not tok.startswith("-") and tok not in ("@@", "@@u") and not FIELD_CODE_RE.match(tok):
+                        flatpak_id = tok
+                        break
+            except ValueError:
+                pass
+        if flatpak_id:
+            for base in (
+                HOME / ".local" / "share" / "flatpak" / "app" / flatpak_id / "current" / "active" / "files",
+                Path("/var/lib/flatpak/app") / flatpak_id / "current" / "active" / "files",
+            ):
+                if base.is_dir():
+                    is_electron_base = (
+                        (base / "share" / "licenses" / "org.electronjs.Electron2.BaseApp").exists()
+                        or (base / "bin" / "zypak-wrapper").exists()
+                        or (base / "bin" / "electron-wrapper").exists()
+                        or has_chromium_dir_markers(base)
+                    )
+                    if is_electron_base or any(base.glob("**/chrome_100_percent.pak")):
+                        bin_path = find_largest_elf_in_dir(base, max_depth=4)
+                        if bin_path:
+                            return ("flatpak", flatpak_id, bin_path)
+            return ("flatpak", flatpak_id, None)
+
+    if pkg == "snap":
+        snap_name = ""
+        for tok in tokens:
+            if tok.startswith("/snap/bin/"):
+                snap_name = tok.split("/snap/bin/", 1)[1].split(".")[0]
+                break
+        if snap_name:
+            snap_dir = Path("/snap") / snap_name / "current"
+            if snap_dir.is_dir():
+                bin_path = find_largest_elf_in_dir(snap_dir, max_depth=4)
+                if bin_path:
+                    return ("snap", snap_name, bin_path)
+        return ("snap", snap_name or None, None)
+
+    idx = 0
+    if tokens and os.path.basename(tokens[0]) == "env":
+        idx = 1
+        while idx < len(tokens) and ("=" in tokens[idx] or tokens[idx].startswith("-")):
+            idx += 1
+    if idx >= len(tokens):
+        return ("native", None, None)
+
+    cmd = tokens[idx]
+    resolved_str = shutil.which(cmd) if "/" not in cmd else cmd
+    if not resolved_str:
+        return ("native", None, None)
+
+    bin_path = resolve_wrapper_to_binary(Path(resolved_str))
+    return ("native", None, bin_path)
+
+
+def desired_mode_and_flags(cap: BinaryCapability, settings: Settings) -> Tuple[str, bool, List[str]]:
+    """
+    Returns (mode, use_scroll_proxy_wrapper, cli_flags).
+    - Non-Electron modern Chromium browsers: native WaylandUnscaledTouchpadScrolling flag.
+    - Electron apps & legacy Chromium (< 156): native Wayland via wayland-scroll-proxy.
+    """
+    if not cap.is_electron and cap.has_unscaled_scroll:
+        if cap.has_scaling_factor:
+            feat = f"{FEATURE_NAME}:scroll_scaling_factor/{settings.scroll_scaling_factor}"
+        else:
+            feat = FEATURE_NAME
+        return (
+            "wayland-unscaled",
+            False,
+            ["--ozone-platform-hint=auto", f"--enable-features={feat}"],
+        )
+
+    if settings.electron_mode == "proxy":
+        return ("wayland-proxy", True, ["--ozone-platform-hint=auto"])
+    if settings.electron_mode == "x11":
+        return ("xwayland-fallback", False, ["--ozone-platform=x11"])
+    return ("none", False, [])
+
+
+def patch_exec_line(
+    exec_val: str,
+    pkg: str,
+    flatpak_id: Optional[str],
+    use_proxy: bool,
+    flags: List[str],
+) -> str:
+    if not flags and not use_proxy:
+        return exec_val
+    try:
+        tokens = shlex.split(exec_val)
+    except ValueError:
+        return exec_val
+    tokens = strip_scroll_launch_prefix(tokens)
+    if not tokens:
+        return exec_val
+
+    app_arg_start = 1
+    if pkg == "flatpak":
+        app_arg_start = len(tokens)
+        try:
+            run_i = tokens.index("run")
+            for i in range(run_i + 1, len(tokens)):
+                t = tokens[i]
+                if flatpak_id and t == flatpak_id:
+                    app_arg_start = i + 1
+                    break
+                if not t.startswith("-") and t not in ("@@", "@@u") and not FIELD_CODE_RE.match(t):
+                    app_arg_start = i + 1
+                    break
+        except ValueError:
+            pass
+    else:
+        idx = 0
+        if os.path.basename(tokens[0]) == "env":
+            idx = 1
+            while idx < len(tokens) and ("=" in tokens[idx] or tokens[idx].startswith("-")):
+                idx += 1
+        app_arg_start = min(idx + 1, len(tokens))
+
+    prefix = tokens[:app_arg_start]
+    rest = tokens[app_arg_start:]
+
+    tail: List[str] = []
+    body: List[str] = list(rest)
+    while body:
+        last = body[-1]
+        if last in ("@@", "@@u") or FIELD_CODE_RE.match(last):
+            tail.insert(0, body.pop())
+        else:
+            break
+
+    cleaned_body: List[str] = []
+    existing_features: List[str] = []
+    skip_next = False
+    for tok in body:
+        if skip_next:
+            skip_next = False
+            continue
+        if tok in ("--ozone-platform", "--ozone-platform-hint"):
+            skip_next = True
+            continue
+        if tok.startswith("--ozone-platform=") or tok.startswith("--ozone-platform-hint="):
+            continue
+        if tok.startswith("--enable-features="):
+            feats = tok.split("=", 1)[1].split(",")
+            for f in feats:
+                f = f.strip()
+                if f and not f.startswith(FEATURE_NAME):
+                    existing_features.append(f)
+            continue
+        cleaned_body.append(tok)
+
+    new_flags: List[str] = []
+    for fl in flags:
+        if fl.startswith("--enable-features="):
+            our_feat = fl.split("=", 1)[1]
+            merged = existing_features + [our_feat]
+            new_flags.append("--enable-features=" + ",".join(merged))
+            existing_features = []
+        else:
+            new_flags.append(fl)
+
+    if existing_features:
+        new_flags.append("--enable-features=" + ",".join(existing_features))
+
+    launcher_prefix = [str(SCROLL_LAUNCH)] if use_proxy else []
+    final_tokens = launcher_prefix + prefix + new_flags + cleaned_body + tail
+
+    def quote_desktop_token(t: str) -> str:
+        if t in ("@@", "@@u") or FIELD_CODE_RE.match(t):
+            return t
+        if re.fullmatch(r"[A-Za-z0-9_./:=+,@-]+", t):
+            return t
+        return shlex.quote(t)
+
+    return " ".join(quote_desktop_token(t) for t in final_tokens)
+
+
+def patch_desktop_content(
+    source_text: str,
+    pkg: str,
+    flatpak_id: Optional[str],
+    mode: str,
+    use_proxy: bool,
+    flags: List[str],
+    source_path: Optional[Path],
+    source_hash: str,
+) -> str:
+    lines = source_text.splitlines()
+    out: List[str] = []
+    in_main = False
+    meta_written = False
+
+    def append_meta() -> None:
+        nonlocal meta_written
+        if meta_written:
+            return
+        out.append(f"{MANAGED_KEY}=true")
+        if source_path is not None:
+            out.append(f"{SOURCE_KEY}={source_path}")
+        out.append(f"{MODE_KEY}={mode}")
+        out.append(f"{HASH_KEY}={source_hash}")
+        meta_written = True
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped.startswith("["):
+            if in_main and not meta_written:
+                append_meta()
+            in_main = (stripped == "[Desktop Entry]")
+            out.append(line)
+            continue
+
+        if in_main and any(
+            stripped.startswith(k + "=")
+            for k in (MANAGED_KEY, SOURCE_KEY, MODE_KEY, HASH_KEY)
+        ):
+            continue
+
+        if stripped.startswith("Exec="):
+            exec_val = line.split("=", 1)[1]
+            patched = patch_exec_line(exec_val, pkg, flatpak_id, use_proxy, flags)
+            out.append(f"Exec={patched}")
+        else:
+            out.append(line)
+
+    if in_main and not meta_written:
+        append_meta()
+
+    return "\n".join(out) + "\n"
+
+
+def flatpak_needs_x11_override(app_id: str) -> bool:
+    try:
+        res = subprocess.run(
+            ["flatpak", "info", "--show-permissions", app_id],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if res.returncode != 0:
+            return False
+        for line in res.stdout.splitlines():
+            if line.startswith("sockets="):
+                sockets = set(s.strip() for s in line.split("=", 1)[1].split(";") if s.strip())
+                return "x11" not in sockets
+    except OSError:
+        pass
+    return False
+
+
+def ensure_flatpak_x11(app_id: str, enable: bool, state: dict) -> bool:
+    managed_fp: List[str] = state.setdefault("flatpak_x11_overrides", [])
+    if enable:
+        if flatpak_needs_x11_override(app_id):
+            subprocess.run(
+                ["flatpak", "override", "--user", "--socket=x11", app_id],
+                capture_output=True,
+                check=False,
+            )
+            if app_id not in managed_fp:
+                managed_fp.append(app_id)
+            return True
+    else:
+        if app_id in managed_fp:
+            subprocess.run(
+                ["flatpak", "override", "--user", "--nosocket=x11", app_id],
+                capture_output=True,
+                check=False,
+            )
+            managed_fp.remove(app_id)
+            return True
+    return False
+
+
+def reload_proxy_service() -> None:
+    subprocess.run(
+        ["systemctl", "--user", "reload-or-restart", "wayland-scroll-proxy.service"],
+        capture_output=True,
+        check=False,
+    )
+
+
+def sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()[:16]
+
+
+def discover_desktop_entries() -> Dict[str, Tuple[str, Path]]:
+    entries: Dict[str, Tuple[str, Path]] = {}
+    for d in UPSTREAM_APP_DIRS:
+        if not d.is_dir():
+            continue
+        try:
+            for p in sorted(d.glob("*.desktop")):
+                if p.name not in entries and p.is_file():
+                    entries[p.name] = ("upstream", p)
+        except OSError:
+            continue
+
+    if USER_APPS_DIR.is_dir():
+        try:
+            for p in sorted(USER_APPS_DIR.glob("*.desktop")):
+                if p.name not in entries and p.is_file():
+                    entries[p.name] = ("local-only", p)
+        except OSError:
+            pass
+
+    return entries
+
+
+def cmd_sync(verbose: bool = False) -> int:
+    CACHE_DIR.mkdir(parents=True, exist_ok=True)
+    STATE_DIR.mkdir(parents=True, exist_ok=True)
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    USER_APPS_DIR.mkdir(parents=True, exist_ok=True)
+
+    with LOCK_PATH.open("w", encoding="utf-8") as lock_f:
+        fcntl.flock(lock_f.fileno(), fcntl.LOCK_EX)
+
+        settings = load_settings()
+        cache = load_json(CACHE_PATH)
+        state = load_json(STATE_PATH)
+        entries = discover_desktop_entries()
+        changed = False
+
+        for name, (origin_kind, src_path) in entries.items():
+            if name in settings.exclude_apps:
+                continue
+            try:
+                src_text = src_path.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+
+            meta = parse_desktop_meta(src_text)
+            if meta.get("Type") != "Application" or meta.get("Hidden", "").lower() == "true":
+                continue
+
+            if origin_kind == "local-only" and meta.get(MANAGED_KEY) == "true" and meta.get(SOURCE_KEY):
+                stale_src = Path(meta[SOURCE_KEY])
+                if not stale_src.exists():
+                    fp_id = meta.get("X-Flatpak", "").strip()
+                    if fp_id:
+                        ensure_flatpak_x11(fp_id, False, state)
+                    try:
+                        src_path.unlink()
+                        changed = True
+                        if verbose:
+                            print(f"[cleanup] Removed stale override: {name}")
+                    except OSError:
+                        pass
+                continue
+
+            pkg, app_id, bin_path = locate_app_binary(src_path, meta)
+            if bin_path is None:
+                continue
+
+            cap = inspect_binary(bin_path, cache)
+            if not cap.is_chromium:
+                continue
+
+            mode, use_proxy, flags = desired_mode_and_flags(cap, settings)
+            if mode == "none":
+                continue
+
+            dest_path = USER_APPS_DIR / name
+
+            if origin_kind == "upstream":
+                if dest_path.exists():
+                    existing_text = dest_path.read_text(encoding="utf-8", errors="ignore")
+                    existing_meta = parse_desktop_meta(existing_text)
+                    if existing_meta.get(MANAGED_KEY) != "true":
+                        if (
+                            FEATURE_NAME in existing_text
+                            or "--ozone-platform=x11" in existing_text
+                            or "chromium-scroll-launch" in existing_text
+                        ):
+                            if verbose:
+                                print(f"[keep-manual] {name} (already manually fixed)")
+                            continue
+
+                src_hash = sha256_text(src_text)
+                patched_text = patch_desktop_content(
+                    src_text, pkg, app_id, mode, use_proxy, flags, src_path, src_hash
+                )
+                if not dest_path.exists() or dest_path.read_text(encoding="utf-8", errors="ignore") != patched_text:
+                    tmp = dest_path.with_suffix(".desktop.tmp")
+                    tmp.write_text(patched_text, encoding="utf-8")
+                    tmp.replace(dest_path)
+                    changed = True
+                    if verbose:
+                        print(f"[patched] {name} ({pkg}, {mode}) -> {dest_path}")
+
+                if pkg == "flatpak" and app_id:
+                    ensure_flatpak_x11(app_id, mode == "xwayland-fallback", state)
+
+            else:
+                backup_file = BACKUP_DIR / f"{name}.orig"
+                if not backup_file.exists() and meta.get(MANAGED_KEY) != "true":
+                    backup_file.write_text(src_text, encoding="utf-8")
+                src_hash = sha256_text(src_text)
+                patched_text = patch_desktop_content(
+                    src_text, pkg, app_id, mode, use_proxy, flags, None, src_hash
+                )
+                cur_meta = parse_desktop_meta(src_text)
+                new_meta = parse_desktop_meta(patched_text)
+                cur_execs = [l for l in src_text.splitlines() if l.strip().startswith("Exec=")]
+                new_execs = [l for l in patched_text.splitlines() if l.strip().startswith("Exec=")]
+                if (
+                    cur_execs != new_execs
+                    or cur_meta.get(MODE_KEY) != new_meta.get(MODE_KEY)
+                    or cur_meta.get(MANAGED_KEY) != "true"
+                ):
+                    tmp = dest_path.with_suffix(".desktop.tmp")
+                    tmp.write_text(patched_text, encoding="utf-8")
+                    tmp.replace(dest_path)
+                    changed = True
+                    if verbose:
+                        print(f"[patched-local] {name} ({mode}) -> {dest_path}")
+
+        save_json(CACHE_PATH, cache)
+        save_json(STATE_PATH, state)
+
+        if changed:
+            updater = shutil.which("update-desktop-database")
+            if updater:
+                subprocess.run([updater, str(USER_APPS_DIR)], capture_output=True, check=False)
+
+    reload_proxy_service()
+    return 0
+
+
+def cmd_set_speed(factor_str: str) -> int:
+    try:
+        val = float(factor_str)
+    except ValueError:
+        print(f"Error: invalid number '{factor_str}' (example: 0.15)", file=sys.stderr)
+        return 1
+    if not (0.02 <= val <= 5.0):
+        print("Error: wayland_scroll_factor must be between 0.02 and 5.0", file=sys.stderr)
+        return 1
+
+    text = CONFIG_PATH.read_text(encoding="utf-8") if CONFIG_PATH.exists() else "[touchpad]\n"
+    if re.search(r"^\s*wayland_scroll_factor\s*=", text, flags=re.MULTILINE):
+        new_text = re.sub(
+            r"^(\s*wayland_scroll_factor\s*=\s*).*$",
+            rf"\g<1>{val:g}",
+            text,
+            flags=re.MULTILINE,
+        )
+    else:
+        new_text = text.rstrip() + f"\nwayland_scroll_factor = {val:g}\n"
+    CONFIG_PATH.write_text(new_text, encoding="utf-8")
+    reload_proxy_service()
+    print(f"Updated wayland_scroll_factor = {val:g} and reloaded wayland-scroll-proxy live!")
+    return 0
+
+
+def cmd_status() -> int:
+    settings = load_settings()
+    cache = load_json(CACHE_PATH)
+    entries = discover_desktop_entries()
+
+    proxy_state = subprocess.run(
+        ["systemctl", "--user", "is-active", "wayland-scroll-proxy.service"],
+        capture_output=True,
+        text=True,
+        check=False,
+    ).stdout.strip() or "inactive"
+
+    print(f"Config: {CONFIG_PATH}")
+    print(f"  scroll_scaling_factor = {settings.scroll_scaling_factor} (native Chromium browsers)")
+    print(f"  wayland_scroll_factor = {settings.wayland_scroll_factor} (Electron / proxy, service={proxy_state})")
+    print(f"  electron_mode         = {settings.electron_mode}")
+    print()
+    print(f"{'DESKTOP FILE':<42} {'PKG':<8} {'CHROMIUM':<15} {'ELECTRON':<10} {'TYPE':<9} {'STATUS'}")
+    print("-" * 112)
+
+    found_any = False
+    for name, (_origin_kind, src_path) in entries.items():
+        try:
+            src_text = src_path.read_text(encoding="utf-8", errors="ignore")
+        except OSError:
+            continue
+        meta = parse_desktop_meta(src_text)
+        if meta.get("Type") != "Application" or meta.get("Hidden", "").lower() == "true":
+            continue
+        pkg, _app_id, bin_path = locate_app_binary(src_path, meta)
+        if bin_path is None:
+            continue
+        cap = inspect_binary(bin_path, cache)
+        if not cap.is_chromium:
+            continue
+        found_any = True
+
+        dest_path = USER_APPS_DIR / name
+        if dest_path.exists():
+            dtext = dest_path.read_text(encoding="utf-8", errors="ignore")
+            dmeta = parse_desktop_meta(dtext)
+            if dmeta.get(MANAGED_KEY) == "true":
+                status = f"managed ({dmeta.get(MODE_KEY, '?')})"
+            elif FEATURE_NAME in dtext:
+                status = "manual (wayland-unscaled)"
+            elif "chromium-scroll-launch" in dtext:
+                status = "manual (wayland-proxy)"
+            elif "--ozone-platform=x11" in dtext:
+                status = "manual (xwayland)"
+            else:
+                status = "unpatched"
+        else:
+            status = "unpatched"
+
+        kind = "electron" if cap.is_electron else "browser"
+        print(
+            f"{name:<42} {pkg:<8} {(cap.chrome_version or '?'):<15} "
+            f"{(cap.electron_version or '-'):<10} {kind:<9} {status}"
+        )
+
+    if not found_any:
+        print("(No Chromium/Electron desktop entries detected)")
+    save_json(CACHE_PATH, cache)
+    return 0
+
+
+def cmd_restore() -> int:
+    state = load_json(STATE_PATH)
+    restored = 0
+    if USER_APPS_DIR.is_dir():
+        for p in sorted(USER_APPS_DIR.glob("*.desktop")):
+            try:
+                text = p.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            meta = parse_desktop_meta(text)
+            if meta.get(MANAGED_KEY) != "true":
+                continue
+            if meta.get(SOURCE_KEY):
+                p.unlink()
+                print(f"[removed] {p}")
+                restored += 1
+            else:
+                backup = BACKUP_DIR / f"{p.name}.orig"
+                if backup.exists():
+                    p.write_text(backup.read_text(encoding="utf-8"), encoding="utf-8")
+                    print(f"[restored] {p} from backup")
+                    restored += 1
+
+    for app_id in list(state.get("flatpak_x11_overrides", [])):
+        ensure_flatpak_x11(app_id, False, state)
+        print(f"[flatpak-reset] {app_id}")
+
+    save_json(STATE_PATH, state)
+    updater = shutil.which("update-desktop-database")
+    if updater:
+        subprocess.run([updater, str(USER_APPS_DIR)], capture_output=True, check=False)
+    print(f"Done. Reverted {restored} managed desktop file(s).")
+    return 0
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(
+        prog="chromium-touchpad-autofix",
+        description="Automatic Wayland touchpad scroll fix for Chromium/Electron apps.",
+    )
+    sub = parser.add_subparsers(dest="cmd")
+
+    p_sync = sub.add_parser("sync", help="Scan and patch Chromium/Electron apps (default)")
+    p_sync.add_argument("-v", "--verbose", action="store_true")
+    p_sync.add_argument("--delay", type=float, default=0.0, help="Debounce delay in seconds")
+
+    sub.add_parser("status", help="Show detected Chromium/Electron apps and fix status")
+
+    p_speed = sub.add_parser("set-speed", help="Live-adjust Electron touchpad scroll speed (e.g. 0.15)")
+    p_speed.add_argument("factor", help="Scroll multiplier (0.02 - 5.0; default 0.15)")
+
+    sub.add_parser("restore", help="Revert all autofix-managed overrides")
+
+    args = parser.parse_args()
+    cmd = args.cmd or "sync"
+
+    if cmd == "sync":
+        if getattr(args, "delay", 0.0) > 0:
+            time.sleep(args.delay)
+        return cmd_sync(verbose=getattr(args, "verbose", False))
+    if cmd == "status":
+        return cmd_status()
+    if cmd == "set-speed":
+        return cmd_set_speed(args.factor)
+    if cmd == "restore":
+        return cmd_restore()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

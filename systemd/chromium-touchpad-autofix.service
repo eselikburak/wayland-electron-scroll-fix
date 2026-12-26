@@ -1,0 +1,11 @@
+[Unit]
+Description=Auto-apply Wayland touchpad scroll fix to Chromium/Electron apps
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/chromium-touchpad-autofix sync --delay 1
+Nice=10
+IOSchedulingClass=idle
+
+[Install]
+WantedBy=default.target
